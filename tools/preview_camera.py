@@ -6,11 +6,12 @@ Usage:
     python tools/preview_camera.py [COM7] [921600] [--conf 0.50]
 
 Controls:
-    C       : bat dau / chay lai hieu chuan 5 diem (luu directions.json)
+    C       : bat dau / chay lai hieu chuan 5 diem (luu directions.json + nap NVS ESP32-S3)
+    U       : nap 5 diem trong directions.json hien tai vao Flash NVS cua ESP32-S3
     SPACE   : lay 8 mau cho huong hien tai (khi dang o che do hieu chuan)
     R       : lay lai huong truoc do (khi dang hieu chuan)
-    S       : luu anh hien tai ra snapshot.pgm
-    Q       : thoat
+    S       : luu anh hien tai ra snapshot.jpg
+    Q       : thoat (tu dong tat Preview, quay lai BLE EyeMouse)
     Esc     : huy che do hieu chuan (hoac thoat neu khong hieu chuan)
 """
 
@@ -64,6 +65,8 @@ class PreviewApp:
         self.stop_event = threading.Event()
         self.latest = None
         self.lock = threading.Lock()
+        self.ser_lock = threading.Lock()
+        self.ser = None
         self.last_raw = None
         self.last_dims = (96, 96)
         self.frame_times = []
@@ -123,7 +126,7 @@ class PreviewApp:
 
         tk.Label(
             self.root,
-            text="C: hieu chuan  |  SPACE: lay 8 mau  |  R: lui 1 buoc  |  S: luu anh  |  Q: thoat",
+            text="C: hieu chuan  |  U: nap NVS ESP32  |  SPACE: lay 8 mau  |  R: lui  |  S: luu anh  |  Q: thoat",
             fg="#aaaaaa",
             bg="#111111",
             font=("Consolas", 9),
@@ -135,6 +138,8 @@ class PreviewApp:
 
         self.root.bind("<c>", self.start_calibration)
         self.root.bind("<C>", self.start_calibration)
+        self.root.bind("<u>", self.push_calibration_to_esp)
+        self.root.bind("<U>", self.push_calibration_to_esp)
         self.root.bind("<space>", self.trigger_capture)
         self.root.bind("<r>", self.redo_prev_step)
         self.root.bind("<R>", self.redo_prev_step)
@@ -239,6 +244,43 @@ class PreviewApp:
         else:
             self.close()
 
+    def _send_serial_cmd(self, cmd: str) -> bool:
+        with self.ser_lock:
+            if self.ser is None or not self.ser.is_open:
+                return False
+            try:
+                self.ser.write((cmd.rstrip("\r\n") + "\n").encode("ascii"))
+                self.ser.flush()
+                return True
+            except Exception:
+                return False
+
+    def _sync_cal_to_esp(self, cal: dict) -> bool:
+        if not cal:
+            return False
+        try:
+            cx, cy = cal["center"]
+            lx, ly = cal["left"]
+            rx, ry = cal["right"]
+            ux, uy = cal["up"]
+            dx, dy = cal["down"]
+        except Exception:
+            return False
+        cmd = f"CAL,{cx:.1f},{cy:.1f},{lx:.1f},{ly:.1f},{rx:.1f},{ry:.1f},{ux:.1f},{uy:.1f},{dx:.1f},{dy:.1f}"
+        return self._send_serial_cmd(cmd)
+
+    def push_calibration_to_esp(self, _event=None):
+        if not self.cal_data:
+            self.cal_label.config(fg="#ffcc80", bg="#6d4c41")
+            self.cal_var.set("Chua co directions.json! Hay bam C de hieu chuan 5 diem truoc.")
+            return
+        if self._sync_cal_to_esp(self.cal_data):
+            self.cal_label.config(fg="#b9f6ca", bg="#1b5e20")
+            self.cal_var.set("DA NAP 5 diem hieu chuan vao Flash NVS cua ESP32-S3! (nghe 2 bip)")
+        else:
+            self.cal_label.config(fg="#ffcc80", bg="#6d4c41")
+            self.cal_var.set("Chua ket noi duoc ESP32-S3 tren cong COM de nap NVS.")
+
     def _finish_calibration(self):
         result = dict(self.cal_temp)
         result["coord_size"] = [self.last_dims[0], self.last_dims[1]]
@@ -253,6 +295,7 @@ class PreviewApp:
         self.cal_data = result
         self.cal_active = False
         self.cal_capturing = False
+        synced = self._sync_cal_to_esp(result)
         cx, cy = result["center"]
         min_span = 12.0 if self.last_dims[0] >= 200 else 8.0
         weak = []
@@ -260,17 +303,18 @@ class PreviewApp:
             vx, vy = result[k][0] - cx, result[k][1] - cy
             if (vx * vx + vy * vy) ** 0.5 < min_span:
                 weak.append(badge)
+        sync_tag = " + DA NAP NVS ESP32-S3" if synced else ""
         if weak:
             self.cal_label.config(fg="#ffcc80", bg="#6d4c41")
             self.cal_var.set(
-                f"DA LUU nhung {','.join(weak)} qua gan C (<{int(min_span)}px)! Nhan C de lay lai cho ro."
+                f"DA LUU{sync_tag} nhung {','.join(weak)} qua gan C (<{int(min_span)}px)! Nhan C lay lai."
             )
         else:
             self.cal_label.config(fg="#b9f6ca", bg="#1b5e20")
             self.cal_var.set(
-                f"DA LUU directions.json! C={result['center']} L={result['left']} R={result['right']} U={result['up']} D={result['down']}"
+                f"DA LUU directions.json{sync_tag}! C={result['center']} L={result['left']} R={result['right']} U={result['up']} D={result['down']}"
             )
-        print("Saved directions.json:", result)
+        print("Saved directions.json:", result, "| NVS synced:", synced)
 
     def reader_loop(self):
         try:
@@ -289,23 +333,36 @@ class PreviewApp:
             return
 
         rx = bytearray()
-        with ser:
+        with self.ser_lock:
+            self.ser = ser
+        try:
             ser.reset_input_buffer()
+            self._send_serial_cmd("PREVIEW,1")
             last_rx_time = time.monotonic()
+            last_preview_req = time.monotonic()
+            got_frame = False
             did_reset_kick = False
             while not self.stop_event.is_set():
                 waiting = ser.in_waiting
                 chunk = ser.read(max(waiting, 512))
+                now_m = time.monotonic()
                 if chunk:
                     rx.extend(chunk)
-                    last_rx_time = time.monotonic()
-                elif not did_reset_kick and time.monotonic() - last_rx_time > 1.5:
+                    last_rx_time = now_m
+                elif not did_reset_kick and now_m - last_rx_time > 1.8:
                     # Neu ESP32-S3 bi dung o che do reset/bootloader do mach CH343, tu kich RST nhe 1 lan
                     did_reset_kick = True
                     ser.rts = True
                     time.sleep(0.08)
                     ser.rts = False
+                    time.sleep(0.6)
+                    self._send_serial_cmd("PREVIEW,1")
                     last_rx_time = time.monotonic()
+                    last_preview_req = last_rx_time
+
+                if not got_frame and now_m - last_preview_req > 0.8:
+                    self._send_serial_cmd("PREVIEW,1")
+                    last_preview_req = now_m
 
                 newest = None
                 while True:
@@ -355,8 +412,18 @@ class PreviewApp:
                         newest = (x, y, conf_x100 / 100.0, state, dir_id, w, h, payload, False, None)
 
                 if newest is not None:
+                    got_frame = True
                     with self.lock:
                         self.latest = newest
+        finally:
+            self._send_serial_cmd("PREVIEW,0")
+            time.sleep(0.05)
+            with self.ser_lock:
+                self.ser = None
+                try:
+                    ser.close()
+                except Exception:
+                    pass
 
     def save_snapshot(self, _event=None):
         if self.last_raw is None:
@@ -574,6 +641,7 @@ class PreviewApp:
 
     def close(self):
         self.stop_event.set()
+        self._send_serial_cmd("PREVIEW,0")
         self.root.destroy()
 
     def run(self):

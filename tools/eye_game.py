@@ -342,67 +342,98 @@ class EyeDungeonApp:
         rx = bytearray()
         with ser:
             ser.reset_input_buffer()
+            try:
+                ser.write(b"PREVIEW,1\n")
+                ser.flush()
+            except Exception:
+                pass
             last_rx = time.monotonic()
+            last_req = last_rx
+            got_frame = False
             kicked = False
-            while not self.stop_event.is_set():
-                chunk = ser.read(max(ser.in_waiting, 512))
-                if chunk:
-                    rx.extend(chunk)
-                    last_rx = time.monotonic()
-                elif not kicked and time.monotonic() - last_rx > 1.5:
-                    kicked = True
-                    ser.rts = True
-                    time.sleep(0.08)
-                    ser.rts = False
-                    last_rx = time.monotonic()
+            try:
+                while not self.stop_event.is_set():
+                    chunk = ser.read(max(ser.in_waiting, 512))
+                    now_m = time.monotonic()
+                    if chunk:
+                        rx.extend(chunk)
+                        last_rx = now_m
+                    elif not kicked and now_m - last_rx > 1.8:
+                        kicked = True
+                        ser.rts = True
+                        time.sleep(0.08)
+                        ser.rts = False
+                        time.sleep(0.6)
+                        try:
+                            ser.write(b"PREVIEW,1\n")
+                            ser.flush()
+                        except Exception:
+                            pass
+                        last_rx = time.monotonic()
+                        last_req = last_rx
 
-                newest = None
-                while True:
-                    cands = []
-                    for mb, mk in ((MAGIC_RAW, "raw"), (MAGIC_JPG, "jpg"), (MAGIC_JPG_HM, "jpg_hm")):
-                        pos = rx.find(mb)
-                        if pos >= 0:
-                            cands.append((pos, mk))
-                    if not cands:
-                        if len(rx) > 3:
-                            del rx[:-3]
-                        break
-                    idx, kind = min(cands, key=lambda kv: kv[0])
-                    if idx > 0:
-                        del rx[:idx]
-                    if kind in ("jpg", "jpg_hm"):
-                        hm_len = HEATMAP_LEN if kind == "jpg_hm" else 0
-                        if len(rx) < 4 + HDR_LEN_JPG:
-                            break
-                        hdr = bytes(rx[4 : 4 + HDR_LEN_JPG])
-                        x, y, c100, st, d_id, w, h, jlen = struct.unpack("<hhHBBHHI", hdr)
-                        if w == 0 or h == 0 or w > 640 or h > 640 or jlen == 0 or jlen > 150000:
-                            del rx[:4]
-                            continue
-                        total = 4 + HDR_LEN_JPG + hm_len + jlen
-                        if len(rx) < total:
-                            break
-                        payload = bytes(rx[4 + HDR_LEN_JPG + hm_len : total])
-                        del rx[:total]
-                        newest = (x, y, c100 / 100.0, st, d_id, w, h, payload, True)
-                    else:
-                        if len(rx) < 4 + HDR_LEN_RAW:
-                            break
-                        hdr = bytes(rx[4 : 4 + HDR_LEN_RAW])
-                        x, y, c100, st, d_id, w, h = struct.unpack("<hhHBBHH", hdr)
-                        if w == 0 or h == 0 or w > 320 or h > 320:
-                            del rx[:4]
-                            continue
-                        total = 4 + HDR_LEN_RAW + w * h
-                        if len(rx) < total:
-                            break
-                        payload = bytes(rx[4 + HDR_LEN_RAW : total])
-                        del rx[:total]
-                        newest = (x, y, c100 / 100.0, st, d_id, w, h, payload, False)
+                    if not got_frame and now_m - last_req > 0.8:
+                        try:
+                            ser.write(b"PREVIEW,1\n")
+                            ser.flush()
+                        except Exception:
+                            pass
+                        last_req = now_m
 
-                if newest is not None:
-                    with self.lock:
-                        self.latest = newest
+                    newest = None
+                    while True:
+                        cands = []
+                        for mb, mk in ((MAGIC_RAW, "raw"), (MAGIC_JPG, "jpg"), (MAGIC_JPG_HM, "jpg_hm")):
+                            pos = rx.find(mb)
+                            if pos >= 0:
+                                cands.append((pos, mk))
+                        if not cands:
+                            if len(rx) > 3:
+                                del rx[:-3]
+                            break
+                        idx, kind = min(cands, key=lambda kv: kv[0])
+                        if idx > 0:
+                            del rx[:idx]
+                        if kind in ("jpg", "jpg_hm"):
+                            hm_len = HEATMAP_LEN if kind == "jpg_hm" else 0
+                            if len(rx) < 4 + HDR_LEN_JPG:
+                                break
+                            hdr = bytes(rx[4 : 4 + HDR_LEN_JPG])
+                            x, y, c100, st, d_id, w, h, jlen = struct.unpack("<hhHBBHHI", hdr)
+                            if w == 0 or h == 0 or w > 640 or h > 640 or jlen == 0 or jlen > 150000:
+                                del rx[:4]
+                                continue
+                            total = 4 + HDR_LEN_JPG + hm_len + jlen
+                            if len(rx) < total:
+                                break
+                            payload = bytes(rx[4 + HDR_LEN_JPG + hm_len : total])
+                            del rx[:total]
+                            newest = (x, y, c100 / 100.0, st, d_id, w, h, payload, True)
+                        else:
+                            if len(rx) < 4 + HDR_LEN_RAW:
+                                break
+                            hdr = bytes(rx[4 : 4 + HDR_LEN_RAW])
+                            x, y, c100, st, d_id, w, h = struct.unpack("<hhHBBHH", hdr)
+                            if w == 0 or h == 0 or w > 320 or h > 320:
+                                del rx[:4]
+                                continue
+                            total = 4 + HDR_LEN_RAW + w * h
+                            if len(rx) < total:
+                                break
+                            payload = bytes(rx[4 + HDR_LEN_RAW : total])
+                            del rx[:total]
+                            newest = (x, y, c100 / 100.0, st, d_id, w, h, payload, False)
+
+                    if newest is not None:
+                        got_frame = True
+                        with self.lock:
+                            self.latest = newest
+            finally:
+                try:
+                    ser.write(b"PREVIEW,0\n")
+                    ser.flush()
+                except Exception:
+                    pass
 
     def _update_camera_ui(self):
         if self.serial_err:
