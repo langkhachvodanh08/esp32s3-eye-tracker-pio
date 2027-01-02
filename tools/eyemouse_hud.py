@@ -235,8 +235,8 @@ class EyeMouseHUD:
         self.banner_visible = False
 
         # 2) Live Eye Camera Canvas (240x240 + 5 anchor points)
-        cam_wrap = tk.Frame(self.root, bg="#0b0f19", padx=8, pady=(6, 4))
-        cam_wrap.pack()
+        cam_wrap = tk.Frame(self.root, bg="#0b0f19")
+        cam_wrap.pack(padx=8, pady=(6, 4))
         self.cam_canvas = tk.Canvas(
             cam_wrap,
             width=CAM_SIZE,
@@ -294,8 +294,8 @@ class EyeMouseHUD:
         self.mode_btn.bind("<Button-1>", lambda _e: self.toggle_ble_mode())
 
         # 4) Blink Duration Bar (0 -> 3.0s)
-        bot = tk.Frame(self.root, bg="#0b0f19", padx=8, pady=(2, 6))
-        bot.pack(fill="x")
+        bot = tk.Frame(self.root, bg="#0b0f19")
+        bot.pack(fill="x", padx=8, pady=(2, 6))
         self.blink_canvas = tk.Canvas(
             bot, width=BAR_W, height=BAR_H, bg="#111827", highlightthickness=1, highlightbackground="#1e293b"
         )
